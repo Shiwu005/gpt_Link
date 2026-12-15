@@ -38,7 +38,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cat > "$stage/network.py" <<'PY'
 #!/usr/bin/python3
-import concurrent.futures as cf, datetime as dt, fcntl, ipaddress, json, os, pathlib, re, statistics, subprocess, sys, tempfile, time
+import base64, concurrent.futures as cf, datetime as dt, fcntl, ipaddress, json, os, pathlib, re, statistics, struct, subprocess, sys, tempfile, time
 D=pathlib.Path('/var/lib/gpt-link-network')
 SERVICES={
  'Google':'https://www.google.com/generate_204',
@@ -71,14 +71,14 @@ def classify(rc,code):
     if code>=500: return '服务端异常'
     return 'HTTP已响应' if code else '无响应'
 def request(url,proxy=None,body=False,resolve=None):
-    args=['/usr/bin/curl','-q','--silent','--show-error','--proto','=https','--connect-timeout','5','--max-time','9','--max-filesize','65536','--write-out','\n%{json}']
+    args=['/usr/bin/curl','-q','--silent','--show-error','--proto','=https','--connect-timeout','5','--max-time','9','--write-out','\n%{json}']
     secret=''
     if proxy:
         args+=['--noproxy','','--proxy','socks5h://127.0.0.1:'+str(proxy['port']),'--config','-']
         secret='proxy-user = "'+proxy['user']+':'+proxy['password']+'"\n'
     else: args+=['--noproxy','*','--proxy','']
     if resolve: args+=['--resolve',resolve]
-    if body: args+=['--header','Accept: application/dns-json, application/json']
+    if body: args+=['--max-filesize','65536','--header','Accept: application/dns-json, application/json']
     else: args+=['--head','--output','/dev/null']
     args+=[url]
     try:
@@ -111,12 +111,20 @@ def ip_info(proxy):
         return dict(ip=ip,country=country,city=city,asn=clean(str(c.get('asn',''))),isp=clean(c.get('isp')))
     except (ValueError,KeyError,TypeError,AttributeError): return None
 def doh(name,pair):
-    r,raw=request(pair[0],body=True,resolve=pair[1])
+    # RFC 8484 binary query; also works for providers without a JSON API.
+    q=struct.pack('!6H',0,0x0100,1,0,0,0)+b'\x07example\x03com\x00'+struct.pack('!2H',1,1)
+    url=pair[0].split('?')[0]
+    if name=='Google DoH': url='https://dns.google/dns-query'
+    url+='?dns='+base64.urlsafe_b64encode(q).decode().rstrip('=')
     try:
-        j=json.loads(raw)
-        valid=r['rc']==0 and r['code']==200 and j.get('Status')==0 and any(a.get('type')==1 for a in j.get('Answer',[]))
-    except (ValueError,TypeError,AttributeError): valid=False
-    return name,dict(ok=valid,ms=r['ms'],status='解析正常' if valid else '解析失败或不可用')
+        p=subprocess.run(['/usr/bin/curl','-q','--silent','--show-error','--noproxy','*','--proxy','','--proto','=https','--connect-timeout','5','--max-time','9','--max-filesize','65536','--resolve',pair[1],'--header','Accept: application/dns-message','--write-out','\n%{json}',url],capture_output=True,timeout=12)
+        raw,meta=p.stdout.rsplit(b'\n',1); m=json.loads(meta)
+        ident,flags,qd,an,ns,ar=struct.unpack('!6H',raw[:12])
+        valid=p.returncode==0 and int(m['http_code'])==200 and ident==0 and bool(flags&0x8000) and not flags&0x0200 and flags&15==0 and qd==1 and an>0
+        ms=round(float(m['time_total'])*1000)
+    except (OSError,ValueError,KeyError,TypeError,struct.error,subprocess.TimeoutExpired):
+        valid=False; ms=None
+    return name,dict(ok=valid,ms=ms,status='解析正常' if valid else '解析失败或不可用')
 def ping():
     try:
         p=subprocess.run(['/usr/bin/ping','-n','-c','3','-W','2','1.1.1.1'],capture_output=True,text=True,timeout=10,env=dict(os.environ,LC_ALL='C'))
@@ -234,6 +242,19 @@ def main():
         tags=[i.get('tag') for i in ins]
         pfile=D/'probes.json'; policies=D/'policies.json'; dnsfile=D/'dns-change.json'
         saved=load(policies,{})
+        if args==['recommend']:
+            snap=load(D/'snapshot.json',{})
+            import time
+            if not 0<=time.time()-snap.get('at',0)<=750: fail('监控数据未就绪或已过期')
+            for name in ('direct','warp'):
+                v=snap.get('routes',{}).get(name)
+                if not v:
+                    print(name+': 尚未启用独立探针'); continue
+                tests=[v['services'].get(n,{}) for n in ('Gemini','Claude','ChatGPT','Google AI Studio')]
+                ok=sum(t.get('status')=='HTTPS可达' for t in tests)
+                print(name+': AI HTTPS可达 '+str(ok)+'/4；24小时Google响应率 '+str(v['health']['rate'])+'%；样本 '+str(v['health']['samples']))
+            print('仅供人工选择；未进行吞吐量测试，不自动切换出口。')
+            return
         if args in ([],['show']):
             print(json.dumps(dict(outbounds=out,inbounds=[i for i in tags if i not in TAGS.values()],
                 dns=[{'tag':i.get('tag'),'type':i.get('type','legacy')} for i in c.get('dns',{}).get('servers',[])],
@@ -299,7 +320,7 @@ def main():
             else: dns.pop('final',None)
             helper['apply'](old,c); dnsfile.unlink()
             print('已恢复原默认DNS')
-        else: fail('用法: gpt-route show | probes-on [DIRECT WARP] | probes-off | policy INBOUND AI VIDEO | clear INBOUND | dns TAG | dns-reset')
+        else: fail('用法: gpt-route show | recommend | probes-on [DIRECT WARP] | probes-off | policy INBOUND AI VIDEO | clear INBOUND | dns TAG | dns-reset')
 if __name__=='__main__':
     try: main()
     except Exception as e:
