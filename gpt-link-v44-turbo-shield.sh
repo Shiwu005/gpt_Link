@@ -157,20 +157,31 @@ def backup():
     # Use private temporary staging, then stream tar to public-key encryption.
     with tempfile.TemporaryDirectory(prefix='.backup-',dir=D) as td:
         temp=pathlib.Path(td); tree=temp/'tree'; tree.mkdir(mode=0o700)
+        copied=0
         def cp(p):
-            p=pathlib.Path(p); safe_copy(p,tree/str(p).lstrip('/'))
+            nonlocal copied
+            p=pathlib.Path(p)
+            if p.exists():
+                copied+=p.stat().st_size
+                if copied>64*1024*1024: raise ValueError('备份源总大小超过64MB')
+            safe_copy(p,tree/str(p).lstrip('/'))
         with (ROOT/'node.lock').open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX)
-            db=tree/'var/lib/gpt-link/accounts.sqlite3'; db.parent.mkdir(parents=True)
-            a=sqlite3.connect('file:/var/lib/gpt-link/accounts.sqlite3?mode=ro',uri=True,timeout=5)
-            b=sqlite3.connect(db)
-            try:
-                a.backup(b,pages=128,sleep=0.05)
-                if b.execute('PRAGMA quick_check').fetchone()[0]!='ok': raise ValueError('数据库校验失败')
-            finally: b.close(); a.close()
-            db.chmod(0o600)
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             cp('/opt/sing-box/config.json')
             for name in ROOT_FILES: cp(ROOT/name)
+        # The online SQLite backup is independent of the short node-config lock.
+        # Recovery is staged, not an atomic cross-service snapshot.
+        source_db=pathlib.Path('/var/lib/gpt-link/accounts.sqlite3')
+        if source_db.stat().st_size>32*1024*1024: raise ValueError('数据库过大，停止自动归档')
+        db=tree/'var/lib/gpt-link/accounts.sqlite3'; db.parent.mkdir(parents=True)
+        a=sqlite3.connect('file:/var/lib/gpt-link/accounts.sqlite3?mode=ro',uri=True,timeout=5)
+        b=sqlite3.connect(db)
+        try:
+            a.backup(b,pages=128,sleep=0.05)
+            if b.execute('PRAGMA quick_check').fetchone()[0]!='ok': raise ValueError('数据库校验失败')
+        finally: b.close(); a.close()
+        db.chmod(0o600)
+        copied+=db.stat().st_size
         for directory,names in STATE_FILES.items():
             for name in names:
                 p=pathlib.Path('/var/lib')/directory/name
@@ -196,6 +207,7 @@ def backup():
             finally: t.stdout.close()
             rc=t.wait(timeout=15)
             if rc or p.returncode or not encrypted.is_file() or encrypted.stat().st_size<100: raise ValueError('加密备份失败')
+        if encrypted.stat().st_size+sum(p.stat().st_size for p in files)>128*1024*1024: raise ValueError('归档将超过本地128MB预算')
         encrypted.chmod(0o600); os.replace(encrypted,dest)
     # No automatic deletion: stop at the local cap until the operator exports old archives.
     return dest
