@@ -46,12 +46,14 @@ ATAG='gptlink-v42-allow'; DTAG='gptlink-v42-deny'
 TZ=dt.timezone(dt.timedelta(hours=8))
 DAY=100_000_000; MONTH=3_000_000_000; RESERVE=524288; CAP=131072
 # Deliberately limited initial domains; public hosting suffixes are not granted wholesale.
-SUFFIX=set('chatgpt.com openai.com oaistatic.com oaiusercontent.com claude.ai anthropic.com claude.com google.com gstatic.com youtube.com youtu.be googlevideo.com ytimg.com googleusercontent.com github.com githubassets.com gitlab.com huggingface.co hf.co perplexity.ai runwayml.com meshy.ai tripo3d.ai luma.ai pika.art elevenlabs.io suno.com midjourney.com leonardo.ai cursor.com cursor.sh windsurf.com modelcontextprotocol.io agentskills.io smithery.ai context7.com npmjs.com npmjs.org pypi.org pythonhosted.org canva.com figma.com notion.so notion.com vultr.com namecheap.com ngrok.com cloudflare.com mistral.ai openrouter.ai replicate.com'.split())
-EXACT=set('api.github.com raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com avatars.githubusercontent.com api.openai.com accounts.google.com www.googleapis.com generativelanguage.googleapis.com youtubei.googleapis.com oauth2.googleapis.com fonts.googleapis.com storage.googleapis.com aistudio.google.com ai.google.dev console.cloud.google.com console.aws.amazon.com portal.azure.com challenges.cloudflare.com cdn.auth0.com api.stripe.com js.stripe.com registry.modelcontextprotocol.io registry.npmjs.org'.split())
+SUFFIX=set('chatgpt.com openai.com oaistatic.com oaiusercontent.com claude.ai anthropic.com claude.com google.com gstatic.com youtube.com youtu.be googlevideo.com ytimg.com googleusercontent.com github.com githubassets.com gitlab.com huggingface.co hf.co perplexity.ai runwayml.com meshy.ai tripo3d.ai luma.ai pika.art elevenlabs.io suno.com midjourney.com leonardo.ai cursor.com cursor.sh windsurf.com modelcontextprotocol.io agentskills.io smithery.ai context7.com npmjs.com npmjs.org pypi.org pythonhosted.org canva.com figma.com notion.so notion.com vultr.com namecheap.com ngrok.com cloudflare.com mistral.ai openrouter.ai replicate.com claudeusercontent.com runway.com lumalabs.ai sora.com klingai.com kling.ai krea.ai ideogram.ai elevenlabs.io tripo3d.ai groq.com cohere.ai ollama.com'.split())
+EXACT=set('api.github.com raw.githubusercontent.com objects.githubusercontent.com release-assets.githubusercontent.com avatars.githubusercontent.com api.openai.com accounts.google.com www.googleapis.com generativelanguage.googleapis.com youtubei.googleapis.com oauth2.googleapis.com fonts.googleapis.com storage.googleapis.com aistudio.google.com ai.google.dev console.cloud.google.com console.aws.amazon.com portal.azure.com challenges.cloudflare.com cdn.auth0.com api.stripe.com js.stripe.com registry.modelcontextprotocol.io static.modelcontextprotocol.io registry.npmjs.org gemini.google.com gemini.gstatic.com notebooklm.google.com notebooklm-pa.googleapis.com aiplatform.googleapis.com ai.google.dev console.aws.amazon.com login.microsoftonline.com dashboard.ngrok.com dash.cloudflare.com files.pythonhosted.org checkout.stripe.com'.split())
 # Do not grant generic user-hosted endpoints automatically. Some explicitly allowed
 # platforms themselves host user content; domain filtering cannot police that content.
 SHARED=set('ngrok-free.app ngrok-free.dev ngrok.io trycloudflare.com workers.dev pages.dev vercel.app netlify.app github.io appspot.com web.app firebaseapp.com onrender.com railway.app fly.dev duckdns.org nip.io sslip.io amazonaws.com azurewebsites.net blob.core.windows.net cloudfront.net r2.dev githubusercontent.com'.split())
 BLOCK=set('dns.google cloudflare-dns.com dns.quad9.net dns.adguard.com'.split())
+# Block known generic user hosting and forwarding hosts even under seeded suffixes.
+BLOCK_SUFFIX=set('sites.google.com translate.goog translate.google.com github.io github.dev ngrok-free.dev ngrok-free.app ngrok.app ngrok.io trycloudflare.com workers.dev pages.dev vercel.app netlify.app appspot.com web.app firebaseapp.com cloudfront.net hf.space'.split())
 BAD_IDS={67,125,133,99,68,80,187,83,117,131,188,134,151,153,175,176,178,191,170,126,128,169,177,192}
 TAG_RE=re.compile(r'(?:vless-(?:reality|grpcr)|trojan-reality|vmess-ws)(?:-warp)?\Z')
 def domain(s):
@@ -63,7 +65,7 @@ def domain(s):
     try: ipaddress.ip_address(s); return None
     except ValueError: return s
 def within(d,ss): return any(d==s or d.endswith('.'+s) for s in ss)
-def seed(d): return d in EXACT or within(d,SUFFIX)
+def seed(d): return not within(d,BLOCK_SUFFIX) and (d in EXACT or within(d,SUFFIX))
 def load(p,default):
     if not p.exists(): return default
     return json.loads(p.read_text())
@@ -94,7 +96,7 @@ def reserve(st):
     atomic(D/'state.json',st)
 def get(st,url,token=None):
     # All caller URLs have fixed trusted origins. No redirects or arbitrary site crawling.
-    if urlsplit(url).hostname not in ('raw.githubusercontent.com','registry.modelcontextprotocol.io','api.cloudflare.com','safebrowsing.googleapis.com'): raise ValueError('source')
+    if urlsplit(url).scheme!='https' or urlsplit(url).hostname not in ('raw.githubusercontent.com','registry.modelcontextprotocol.io','api.cloudflare.com','safebrowsing.googleapis.com'): raise ValueError('source')
     reserve(st)
     # Secrets are supplied via stdin, not argv or journal.
     if any(c in url for c in '"\\\r\n') or token and not re.fullmatch(r'[A-Za-z0-9_-]{15,256}',token): raise ValueError('invalid credential')
@@ -113,7 +115,7 @@ def busy():
     except (OSError,ValueError,KeyError,TypeError): pass
     return os.getloadavg()[0]>max(1,os.cpu_count() or 1)*0.8
 def add_candidate(st,d,source,now):
-    if not d or seed(d) or within(d,SHARED) or within(d,BLOCK): return
+    if not d or seed(d) or within(d,SHARED|BLOCK|BLOCK_SUFFIX): return
     c=st.setdefault('candidates',{})
     if d not in c and len(c)>=4000: return
     x=c.setdefault(d,{'sources':{},'seen':now})
@@ -124,7 +126,8 @@ def discover(st,now):
     # Public community list is only a discovery hint, never an authorization.
     try:
         base='https://raw.githubusercontent.com/v2fly/domain-list-community/master/data/'
-        queue=['category-ai-!cn']; done=set()
+        queue=st.get('community_queue') or ['category-ai-!cn','category-ai-cn']; done=set()
+        # Bound each batch, continue unfinished includes next discovery cycle.
         while queue and len(done)<12:
             name=queue.pop(0)
             if name in done or not re.fullmatch('[a-z0-9!_-]{1,80}',name): continue
@@ -139,8 +142,16 @@ def discover(st,now):
                 if v.startswith('full:'): v=v[5:]
                 elif ':' in v: continue
                 add_candidate(st,domain(v),'community',now)
+        st['community_queue']=queue[:80]
         st['community']='ok'
     except Exception: st['community']='unavailable'
+    try:
+        raw=get(st,'https://raw.githubusercontent.com/nullgen-inc/ai-blocklist/main/lists/ai.domains.txt').decode()
+        items=[domain(v.strip()) for v in raw.splitlines() if v.strip() and not v.lstrip().startswith('#')]
+        if sum(bool(v) for v in items)<30: raise ValueError('unexpected AI catalog')
+        for d in items: add_candidate(st,d,'second-community',now)
+        st['second_community']='ok'
+    except Exception: st['second_community']='unavailable'
     # Registry publisher metadata is not a security endorsement.
     try:
         since=dt.datetime.fromtimestamp(now-86400*2,dt.timezone.utc).isoformat().replace('+00:00','Z')
@@ -188,7 +199,7 @@ def collect(st,now):
             d,port=v; bucket=rows.setdefault(day(at),{})
             if d not in bucket and len(bucket)>=1500: d='[其他目标]'
             bucket[d]=bucket.get(d,0)+1; count+=1
-            if d not in ('[IP目标]','[其他目标]') and port in (80,443): add_candidate(st,d,'observed',now)
+            if st.get('observed_review') and d not in ('[IP目标]','[其他目标]') and port in (80,443): add_candidate(st,d,'observed',now)
         except (ValueError,KeyError,TypeError,AttributeError): continue
     cutoff=(dt.date.fromisoformat(day(now))-dt.timedelta(days=6)).isoformat()
     st['observed']={k:v for k,v in rows.items() if k>=cutoff}
@@ -209,7 +220,7 @@ def cf_verdict(j,d,registry):
     if allids&BAD_IDS or allsup&{2,8,21,31,32} or risks or inherited: return 'deny'
     score=r.get('risk_score')
     if not isinstance(score,(int,float)) or not 0<=score<=0.2: return 'unknown'
-    if 184 in ids or registry and 69 in ids: return 'pass'
+    if 184 in ids: return 'pass'
     return 'unknown'
 def prune(st,now):
     cutoff=(dt.date.fromisoformat(day(now))-dt.timedelta(days=6)).isoformat()
@@ -229,7 +240,7 @@ def review(st,now):
     decisions=st.setdefault('decisions',{})
     candidates=st.setdefault('candidates',{})
     # prioritize actually requested domains, then expired grants, then discoveries
-    due=[d for d,x in candidates.items() if now>=decisions.get(d,{}).get('retry',0) and not seed(d) and not within(d,SHARED) and not within(d,BLOCK)]
+    due=[d for d,x in candidates.items() if now>=decisions.get(d,{}).get('retry',0) and not seed(d) and not within(d,SHARED) and not within(d,BLOCK|BLOCK_SUFFIX) and (st.get('observed_review') or any(k!='observed' for k in x['sources']))]
     due.sort(key=lambda d:(0 if 'observed' in candidates[d]['sources'] else 1,decisions.get(d,{}).get('retry',0),d))
     for d in due[:8]:
         try:
@@ -266,9 +277,9 @@ def rules(st,now):
     denied=set(BLOCK)|{d for d,v in manual.items() if v=='deny'}
     denied|={d for d,x in st.get('decisions',{}).items() if x['status']=='deny' and x['expires']>now}
     auto={d for d,x in st.get('decisions',{}).items() if x['status']=='allow' and x['expires']>now and not within(d,SHARED)}
-    exact=(EXACT|auto|{d for d,v in manual.items() if v=='allow'})-denied
+    exact={d for d in (EXACT|auto|{d for d,v in manual.items() if v=='allow'})-denied if not within(d,BLOCK_SUFFIX)}
     # Exact denies take precedence over allowed suffixes.
-    return {'version':3,'rules':[{'domain':sorted(exact),'domain_suffix':sorted(SUFFIX)}]}, {'version':3,'rules':[{'domain':sorted(denied)}]}
+    return {'version':3,'rules':[{'domain':sorted(exact),'domain_suffix':sorted(SUFFIX)}]}, {'version':3,'rules':[{'domain':sorted(denied),'domain_suffix':sorted(BLOCK_SUFFIX)}]}
 def publish(st,now):
     a,b=rules(st,now)
     for path,value in ((ALLOW,a),(DENY,b)):
@@ -283,6 +294,7 @@ def route_rules(tags):
     def both(other): return {'type':'logical','mode':'and','rules':[scope,other],'action':'reject'}
     return [
       both({'ip_is_private':True}),
+      both({'ip_cidr':['169.254.0.0/16','100.64.0.0/10','0.0.0.0/8','127.0.0.0/8','224.0.0.0/4','::1/128','fe80::/10','fc00::/7','ff00::/8']}),
       both({'network':'udp'}),
       both({'port':[80,443],'invert':True}),
       both({'rule_set':[DTAG]}),
@@ -319,15 +331,15 @@ def status(st,now):
     for bucket in st.get('observed',{}).values(): counts.update(bucket)
     a,b=rules(st,now)
     approved={d for d,x in st.get('decisions',{}).items() if x['status']=='allow' and x['expires']>now}
-    allowed=lambda d: not within(d,BLOCK) and d not in b['rules'][0]['domain'] and (seed(d) or d in a['rules'][0]['domain'])
+    allowed=lambda d: not within(d,BLOCK|BLOCK_SUFFIX) and d not in b['rules'][0]['domain'] and (seed(d) or d in a['rules'][0]['domain'])
     unknown=sum(n for d,n in counts.items() if not allowed(d))
     # Confirm the actual configuration still contains all installed rules.
     cfg=load(CFG,{})
     r=cfg.get('route',{})
     installed=st.get('installed_rules',[])
-    active=bool(installed and all(x in r.get('rules',[]) for x in installed) and all(x in r.get('rule_set',[]) for x in st.get('installed_sets',[])))
+    active=bool(installed and r.get('rules',[])[:len(installed)]==installed and all(x in r.get('rule_set',[]) for x in st.get('installed_sets',[])))
     out=dict(at=now,mode='enforce' if active else 'observe' if not installed else 'drift',
-      api=st.get('review_status','等待首次审核'),community=st.get('community','pending'),registry=st.get('registry','pending'),
+      api=st.get('review_status','等待首次审核'),community=st.get('community','pending'),second_community=st.get('second_community','pending'),registry=st.get('registry','pending'),audit_enabled=bool(st.get('audit_enabled')),observed_review=bool(st.get('observed_review')),
       budget=budget(st,now),log_status=st.get('log_status','pending'),total=sum(counts.values()),unlisted=unknown,
       seeds=len(EXACT|SUFFIX),auto=len(approved),pending=len(st.get('candidates',{}))-len(approved),
       top=[{'domain':d,'count':n,'policy':'允许' if allowed(d) else '未授权'} for d,n in counts.most_common(30)],
@@ -344,7 +356,8 @@ def tests():
     j={'success':True,'result':{'domain':'ai.example.com','content_categories':[{'id':184}],'risk_types':[],'risk_score':0.1}}
     assert cf_verdict(j,'ai.example.com',False)=='pass'
     j['result']['risk_types']=[{'id':131}]; assert cf_verdict(j,'ai.example.com',False)=='deny'
-    assert len(route_rules(['vless-reality']))==5
+    assert len(route_rules(['vless-reality']))==6
+    assert not seed('sites.google.com') and seed('gemini.google.com')
     a,b=rules({'decisions':{'newai.com':{'status':'allow','expires':20},'oldai.com':{'status':'allow','expires':1}}},10)
     assert 'newai.com' in a['rules'][0]['domain'] and 'oldai.com' not in a['rules'][0]['domain']
     assert cycle(dt.datetime(2026,12,15,23,tzinfo=TZ).timestamp())=='2026-11-16'
@@ -357,8 +370,25 @@ def main():
         fcntl.flock(lock,fcntl.LOCK_EX)
         now=int(time.time()); st=load(D/'state.json',{'last_collect':now,'installed_at':now})
         prune(st,now)
-        if args==['keys']:
-            print('仅发送待审核的域名给Cloudflare与Google；不发送用户名、访问路径或内容。')
+        if args==['audit-on']:
+            if input('已向所有使用者明确告知7天聚合目标域名统计，且获得同意？输入 YES: ')!='YES': return
+            st['audit_enabled']=True; st['last_collect']=now
+        elif args==['audit-off']:
+            st['audit_enabled']=False; st['observed_review']=False; st['observed']={}; st['log_status']='disabled'
+            for d,x in list(st.get('candidates',{}).items()):
+                x['sources'].pop('observed',None)
+                if not x['sources']: st['candidates'].pop(d,None); st.get('decisions',{}).pop(d,None)
+        elif args==['observed-review-on']:
+            if not st.get('audit_enabled'): raise ValueError('先开启并告知域名统计')
+            if input('使用者已同意待审核的目标域名（不含身份、路径、内容）提交给Cloudflare和Google？输入 YES: ')!='YES': return
+            st['observed_review']=True
+        elif args==['observed-review-off']:
+            st['observed_review']=False
+            for d,x in list(st.get('candidates',{}).items()):
+                x['sources'].pop('observed',None)
+                if not x['sources']: st['candidates'].pop(d,None); st.get('decisions',{}).pop(d,None)
+        elif args==['keys']:
+            print('仅发送公开目录候选域名；若另行启用observed-review-on，才发送观察到的未知域名。不发送用户名、访问路径或内容。')
             account=input('Cloudflare Account ID: ').strip()
             cf=getpass.getpass('Cloudflare Intel Read token: ').strip()
             google=getpass.getpass('Google Safe Browsing API key: ').strip()
@@ -375,19 +405,20 @@ def main():
         elif len(args)==2 and args[0] in ('allow','deny','forget'):
             d=domain(args[1])
             if not d: raise ValueError('invalid domain')
-            if args[0]=='allow' and within(d,SHARED): raise ValueError('共享托管/隧道域名不支持手动放行')
+            if args[0]=='allow' and within(d,SHARED|BLOCK|BLOCK_SUFFIX): raise ValueError('共享托管/隧道域名不支持手动放行')
             m=st.setdefault('manual',{})
             if args[0]=='forget': m.pop(d,None)
             else: m[d]=args[0]
         elif args in (['show'],['weekly']):
             print((D/('weekly.json' if args==['weekly'] else 'snapshot.json')).read_text()); return
         elif args in (['tick'],['refresh']):
-            collect(st,now)
+            if st.get('audit_enabled'): collect(st,now)
+            else: st['log_status']='disabled'
             if not busy():
                 discover(st,now); review(st,now)
             else: st['review_status']='服务器繁忙，暂停外部审核'
         elif args==['init']: pass
-        else: raise ValueError('usage: gpt-policy show|weekly|keys|refresh|enforce|off|allow DOMAIN|deny DOMAIN|forget DOMAIN')
+        else: raise ValueError('usage: gpt-policy show|weekly|keys|refresh|enforce|off|audit-on|audit-off|observed-review-on|observed-review-off|allow DOMAIN|deny DOMAIN|forget DOMAIN')
         publish(st,int(time.time()))
         atomic(D/'state.json',st)
         status(st,int(time.time()))
@@ -409,7 +440,7 @@ def replace(old,new):
 if 'def network_panel():' not in s or 'def monitor_panel():' not in s or 'def region_payload(' not in s: raise SystemExit('请先安装V4.1')
 helper=r'''
 def policy_panel(a):
-    notice='<section><h2>AI生态访问政策</h2><p>私人共享网络仅用于获准的AI、Google、YouTube及相关开发服务。系统可能统计目标域名及连接次数，保留最近7个自然日，不采集聊天、密码、搜索词或网页内容。待审核域名可能提交给分类和安全服务。</p>'
+    notice='<section><h2>AI生态访问政策</h2><p>私人共享网络仅用于获准的AI、Google、YouTube及相关开发服务。聚合域名统计默认关闭；经使用者知情同意后可开启，保留最近7个自然日，不采集聊天、密码、搜索词或网页内容。仅在另行同意并开启后，才提交观察到的未知域名给分类和安全服务。</p>'
     try:
         x=json.loads(pathlib.Path('/var/lib/gpt-link-policy/snapshot.json').read_text())
         if not 0<=time.time()-x['at']<=900: raise ValueError('stale')
@@ -417,13 +448,13 @@ def policy_panel(a):
     modes={'observe':'观察模式（不拦截）','enforce':'白名单模式','drift':'配置不一致，请管理员检查'}
     b=notice+'<p>当前：'+esc(modes.get(x['mode'],'未知'))+'</p>'
     if a['role']!='super': return b+'</section>'
-    b+='<h3>自动审核</h3><p>'+esc(x['api'])+'</p><p>社区来源：'+esc(x['community'])+' · MCP Registry：'+esc(x['registry'])+'</p>'
+    b+='<h3>自动审核</h3><p>'+esc(x['api'])+'</p><p>社区来源：'+esc(x['community'])+' · 第二公开目录：'+esc(x['second_community'])+' · MCP Registry：'+esc(x['registry'])+'</p>'
     b+='<div class="metric-grid">'
     for name,val in [('基础域名',x['seeds']),('有效自动授权',x['auto']),('待处理候选',max(0,x['pending'])),('近7日观测连接',x['total'])]:
         b+='<div class="metric"><small>'+esc(name)+'</small><strong>'+esc(val)+'</strong></div>'
     b+='</div><p>近7日观测连接中，按当前规则未授权：'+esc(x['unlisted'])+'（不是实际拦截次数）。日志状态：'+esc(x['log_status'])+'</p>'
     q=x['budget']; b+='<h3>审核请求预算</h3><p>今日 '+esc(f"{q['today']/1e6:.2f}")+' / 100 MB · 本周期 '+esc(f"{q['month']/1e6:.2f}")+' / 3000 MB</p><progress max="3000000000" value="'+str(q['month'])+'"></progress><small>保守请求预留值，不是网卡实测；低优先级、限速，繁忙暂停。</small>'
-    b+='<h3>近7日目标域名排行</h3>'
+    b+='<h3>近7日目标域名排行</h3><p>聚合日志：'+('已开启' if x['audit_enabled'] else '关闭')+' · 访问触发外部审核：'+('已开启' if x['observed_review'] else '关闭')+'</p>'
     for r in x['top']:
         b+='<div class="statusline"><span>'+esc(r['domain'])+'</span><span>'+esc(r['count'])+' · '+esc(r['policy'])+'</span></div>'
     b+='<h3>最近自动审核</h3>'
@@ -504,5 +535,6 @@ systemctl is-active --quiet gpt-link-policy.timer || fail '定时器未启动'
 changed=0
 echo "GPT-link V4.2 安装完成（观察模式）；面板备份：$backup"
 echo 'gpt-policy keys：一次性配置分类/安全API；gpt-policy show：查看状态；gpt-policy enforce：确认后启用限制；gpt-policy off：恢复原路由。'
+echo '域名统计默认关闭。取得使用者同意后执行 gpt-policy audit-on；如同意外部分类观察到的未知域名，执行 gpt-policy observed-review-on。'
 echo '安装不修改Sing-Box路由。原账号、流量、域名及60秒机制保留。'
 /usr/local/bin/gpt-url || true
