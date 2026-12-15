@@ -38,7 +38,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cat > "$stage/shield44.py" <<'PY'
 #!/usr/bin/python3
-import datetime as dt, fcntl, grp, hashlib, ipaddress, json, os, pathlib, re, shutil, socket, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import datetime as dt, fcntl, grp, hashlib, ipaddress, json, os, pathlib, re, resource, runpy, shutil, sqlite3, subprocess, sys, tarfile, tempfile, time
 D=pathlib.Path('/var/lib/gpt-link-shield')
 ROOT=pathlib.Path('/opt/gpt-link')
 TZ=dt.timezone(dt.timedelta(hours=8))
@@ -49,7 +49,7 @@ ROOT_FILES='panel.py node.py tunnel.py traffic.py monitor.py network.py route41.
 STATE_FILES={
  'gpt-link-traffic':['snapshot.json','interface','state.json'],
  'gpt-link-network':['snapshot.json','state.json','probes.json','policies.json','dns-change.json'],
- 'gpt-link-policy':['state.json','keys.json','allow.json','deny.json'],
+ 'gpt-link-policy':['state.json','keys.json'],
  'gpt-link-turbo':['nodes.json'],
  'gpt-link-monitor':['state.json'],
  'gpt-link-shield':['recipient','tuning.json']}
@@ -75,7 +75,7 @@ def cmd(args,timeout=10):
     except (OSError,subprocess.SubprocessError): return None
 def active(u): return cmd(['systemctl','is-active',u])=='active'
 def health():
-    return cmd(['curl','--noproxy','*','--proxy','','-fsS','--max-time','3','http://127.0.0.1:8443/health'])=='ok'
+    return cmd(['curl','-q','--noproxy','*','--proxy','','-fsS','--max-time','3','http://127.0.0.1:8443/health'])=='ok'
 def sysval(k): return read('/proc/sys/'+k.replace('.','/'))
 def setval(k,v):
     if cmd(['sysctl','-w',k+'='+str(v)]) is None or sysval(k)!=str(v): raise ValueError('内核参数写入失败')
@@ -112,6 +112,7 @@ def diagnostics():
     if not recipient: notes.append('加密备份未配置：请在可信设备生成age密钥并仅导入公钥')
     if recipient and not shutil.which('age'): notes.append('未安装age加密工具')
     if last: notes.append('已有本地加密备份；请复制至VPS以外并妥善保管私钥')
+    if len(files)>=14 or sum(p.stat().st_size for p in files)>=128*1024*1024: notes.append('本地备份已达上限；转存后清理旧归档以继续每日备份')
     if sysval('net.ipv4.tcp_congestion_control')=='bbr': notes.append('已启用BBR；仅凭算法名称无法判定v1/v3')
     state=dict(at=now,mode='safe',kernel=os.uname().release,bbr=sysval('net.ipv4.tcp_congestion_control'),
       qdisc=sysval('net.core.default_qdisc'),mtu_probing=sysval(PARAMS['mtu']),tfo=sysval(PARAMS['tfo']),
@@ -140,10 +141,16 @@ def private_policy(src,dst):
         if not x.get('sources'):
             st['candidates'].pop(d,None); st.get('decisions',{}).pop(d,None)
     dst.parent.mkdir(parents=True,exist_ok=True); save(dst,st)
+    # Rebuild rule sets from the sanitized policy rather than copying usage-derived grants.
+    policy=runpy.run_path(str(ROOT/'policy42.py'))
+    a,b=policy['rules'](st,int(time.time()))
+    save(dst.parent/'allow.json',a); save(dst.parent/'deny.json',b)
 def backup():
     recipient=read(D/'recipient')
     if not validate_recipient(recipient) or not shutil.which('age'): raise ValueError('需要有效age公钥及age工具')
-    if shutil.disk_usage(D).free<256*1024*1024: raise ValueError('剩余磁盘不足256MB')
+    if shutil.disk_usage(D).free<512*1024*1024: raise ValueError('剩余磁盘不足512MB')
+    files=list((D/'exports').glob('gpt-link-*.tar.age'))
+    if len(files)>=14 or sum(p.stat().st_size for p in files)>=128*1024*1024: raise ValueError('本地备份已达14份或128MB；请先安全转存并清理旧备份')
     stamp=dt.datetime.now(TZ).strftime('%Y%m%d-%H%M%S')
     dest=D/'exports'/('gpt-link-'+stamp+'.tar.age')
     if dest.exists(): raise ValueError('同名备份已存在')
@@ -180,6 +187,7 @@ def backup():
         for p in tree.rglob('*'):
             if p.is_file(): manifest[str(p.relative_to(tree))]=dict(sha256=hashlib.sha256(p.read_bytes()).hexdigest(),size=p.stat().st_size)
         if 'opt/sing-box/config.json' not in manifest: raise ValueError('缺少核心配置')
+        if sum(v['size'] for v in manifest.values())>64*1024*1024: raise ValueError('备份源总大小超过64MB；停止自动归档')
         save(tree/'manifest.json',dict(schema=1,created=stamp,files=manifest,notes='Sensitive configuration archive; staging only; verify paths, packages, service ownership, node address, credentials and network policy before restoring.'))
         encrypted=temp/'backup.age'
         with subprocess.Popen(['tar','-C',str(tree),'-cf','-','.'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as t:
@@ -189,7 +197,7 @@ def backup():
             rc=t.wait(timeout=15)
             if rc or p.returncode or not encrypted.is_file() or encrypted.stat().st_size<100: raise ValueError('加密备份失败')
         encrypted.chmod(0o600); os.replace(encrypted,dest)
-    # No automatic deletion: external retention is the administrator's decision.
+    # No automatic deletion: stop at the local cap until the operator exports old archives.
     return dest
 def safe_path(name):
     p=pathlib.PurePosixPath(name)
@@ -201,7 +209,8 @@ def verify_archive(archive,identity,dest):
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.restore-',dir=dest.parent) as td:
         temp=pathlib.Path(td); tar=temp/'archive.tar'; tree=temp/'tree'; tree.mkdir(mode=0o700)
-        subprocess.run(['age','-d','-i',str(identity),'-o',str(tar),str(archive)],check=True,timeout=120,stdout=subprocess.DEVNULL)
+        def limit(): resource.setrlimit(resource.RLIMIT_FSIZE,(256*1024*1024,256*1024*1024))
+        subprocess.run(['age','-d','-i',str(identity),'-o',str(tar),str(archive)],check=True,timeout=120,stdout=subprocess.DEVNULL,preexec_fn=limit)
         if tar.stat().st_size>256*1024*1024: raise ValueError('解密归档过大')
         total=0; seen=set()
         with tarfile.open(tar,'r:') as f:
@@ -236,6 +245,11 @@ def tune(kind,undo=False):
     key=PARAMS[kind]; before=sysval(key)
     if before is None or not before.isdigit(): raise ValueError('内核不支持此参数')
     st=load(D/'tuning.json',{})
+    boot=read('/proc/sys/kernel/random/boot_id')
+    if kind in st and st[kind].get('boot')!=boot:
+        if before!=st[kind]['old']: raise ValueError('重启后参数不同于原值；需人工检查')
+        del st[kind]; save(D/'tuning.json',st)
+        if undo: print('重启已恢复原参数'); return
     if undo:
         r=st.get(kind)
         if not r or before!=r['new']: raise ValueError('没有匹配的调整记录或配置已被外部修改')
@@ -267,6 +281,8 @@ def tests():
 def main():
     args=sys.argv[1:]
     if args==['selftest']: tests(); return
+    if len(args)==4 and args[0]=='stage-restore':
+        verify_archive(*map(pathlib.Path,args[1:])); return
     if os.geteuid()!=0: raise ValueError('需要root')
     with (D/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
@@ -274,7 +290,9 @@ def main():
             diagnostics()
             if args==['tick'] and validate_recipient(read(D/'recipient')) and shutil.which('age'):
                 today=dt.datetime.now(TZ).strftime('%Y%m%d')
-                if not list((D/'exports').glob('gpt-link-'+today+'-*.tar.age')):
+                mon=load(pathlib.Path('/var/lib/gpt-link-monitor/snapshot.json'),{})
+                busy=0<=time.time()-mon.get('at',0)<=150 and ((mon.get('cpu') or 0)>=75 or (mon.get('up') or 0)+(mon.get('down') or 0)>=5_000_000)
+                if not busy and not list((D/'exports').glob('gpt-link-'+today+'-*.tar.age')):
                     # Backup once per day; no offsite upload or automatic removal.
                     try:
                         backup()
@@ -294,8 +312,6 @@ def main():
                 p.chmod(0o600)
             diagnostics()
         elif args==['backup']: print(str(backup())); diagnostics()
-        elif len(args)==4 and args[0]=='stage-restore':
-            verify_archive(*map(pathlib.Path,args[1:]))
         elif len(args)==2 and args[0] in ('tune','undo'):
             tune(args[1],args[0]=='undo'); diagnostics()
         else: raise ValueError('gpt-shield show | backup-key | backup | stage-restore ARCHIVE IDENTITY NEW_DIR | tune mtu|tfo | undo mtu|tfo')
@@ -360,6 +376,8 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/gpt-link-shield /opt/gpt-link/node.lock
+# SQLite online backup may need access to an existing WAL shared-memory file.
+ReadWritePaths=/var/lib/gpt-link
 UNIT
 cat > "$stage/shield.timer" <<'UNIT'
 [Unit]
