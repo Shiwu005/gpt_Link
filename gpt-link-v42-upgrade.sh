@@ -211,6 +211,16 @@ def cf_verdict(j,d,registry):
     if not isinstance(score,(int,float)) or not 0<=score<=0.2: return 'unknown'
     if 184 in ids or registry and 69 in ids: return 'pass'
     return 'unknown'
+def prune(st,now):
+    cutoff=(dt.date.fromisoformat(day(now))-dt.timedelta(days=6)).isoformat()
+    st['observed']={k:v for k,v in st.get('observed',{}).items() if k>=cutoff}
+    decisions=st.setdefault('decisions',{})
+    candidates=st.setdefault('candidates',{})
+    for d,x in list(decisions.items()):
+        if now-x.get('at',0)>7*86400: del decisions[d]
+    for d,x in list(candidates.items()):
+        x['sources']={k:v for k,v in x['sources'].items() if now-v<=7*86400}
+        if not x['sources'] and d not in decisions: del candidates[d]
 def review(st,now):
     keys=load(D/'keys.json',{})
     if not all(keys.get(k) for k in ('account','cf','google')):
@@ -218,11 +228,6 @@ def review(st,now):
     if busy(): st['review_status']='服务器繁忙，暂停外部审核'; return
     decisions=st.setdefault('decisions',{})
     candidates=st.setdefault('candidates',{})
-    for d,x in list(candidates.items()):
-        x['sources']={k:v for k,v in x['sources'].items() if now-v<=7*86400}
-        if not x['sources'] and d not in decisions: del candidates[d]
-    for d,x in list(decisions.items()):
-        if now-x.get('at',0)>7*86400: del decisions[d]
     # prioritize actually requested domains, then expired grants, then discoveries
     due=[d for d,x in candidates.items() if now>=decisions.get(d,{}).get('retry',0) and not seed(d) and not within(d,SHARED) and not within(d,BLOCK)]
     due.sort(key=lambda d:(0 if 'observed' in candidates[d]['sources'] else 1,decisions.get(d,{}).get('retry',0),d))
@@ -328,6 +333,8 @@ def status(st,now):
       top=[{'domain':d,'count':n,'policy':'允许' if allowed(d) else '未授权'} for d,n in counts.most_common(30)],
       recent=[{'domain':d,'status':x['status'],'reason':x['reason']} for d,x in sorted(st.get('decisions',{}).items(),key=lambda t:t[1]['at'],reverse=True)[:20]])
     atomic(D/'snapshot.json',out,0o640,grp.getgrnam('gpt-link').gr_gid)
+    # Rolling weekly report; no individual domain history beyond the seven-day window.
+    atomic(D/'weekly.json',dict(at=now,period='最近7个自然日',mode=out['mode'],observed=out['total'],unlisted=out['unlisted'],auto=out['auto'],budget=out['budget'],log_status=out['log_status'],api=out['api']))
 def tests():
     assert domain('EXAMPLE.COM.')=='example.com' and domain('127.0.0.1') is None and domain('foo.local') is None
     assert within('a.google.com',{'google.com'}) and not within('evilgoogle.com',{'google.com'})
@@ -348,7 +355,8 @@ def main():
     if os.geteuid()!=0: raise ValueError('root required')
     with (D/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        now=int(time.time()); st=load(D/'state.json',{'last_collect':now})
+        now=int(time.time()); st=load(D/'state.json',{'last_collect':now,'installed_at':now})
+        prune(st,now)
         if args==['keys']:
             print('仅发送待审核的域名给Cloudflare与Google；不发送用户名、访问路径或内容。')
             account=input('Cloudflare Account ID: ').strip()
@@ -359,6 +367,7 @@ def main():
             st['review_status']='API已配置，等待实际验证'
         elif args==['enforce']:
             publish(st,now)
+            if now-st.get('installed_at',now)<86400: print('注意：观察时间不足24小时，建议先完成实际客户端测试。')
             print('此模式限制所有兼容入站（包括原始凭据），拒绝UDP及非80/443端口；Sing-Box会短暂重启。')
             if input('确认已告知使用者并完成客户端测试？输入 YES: ')!='YES': return
             enforcement(st,True)
@@ -370,15 +379,15 @@ def main():
             m=st.setdefault('manual',{})
             if args[0]=='forget': m.pop(d,None)
             else: m[d]=args[0]
-        elif args==['show']:
-            print((D/'snapshot.json').read_text()); return
+        elif args in (['show'],['weekly']):
+            print((D/('weekly.json' if args==['weekly'] else 'snapshot.json')).read_text()); return
         elif args in (['tick'],['refresh']):
             collect(st,now)
             if not busy():
                 discover(st,now); review(st,now)
             else: st['review_status']='服务器繁忙，暂停外部审核'
         elif args==['init']: pass
-        else: raise ValueError('usage: gpt-policy show|keys|refresh|enforce|off|allow DOMAIN|deny DOMAIN|forget DOMAIN')
+        else: raise ValueError('usage: gpt-policy show|weekly|keys|refresh|enforce|off|allow DOMAIN|deny DOMAIN|forget DOMAIN')
         publish(st,int(time.time()))
         atomic(D/'state.json',st)
         status(st,int(time.time()))
