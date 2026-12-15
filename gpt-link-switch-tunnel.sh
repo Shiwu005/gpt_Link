@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GPT-link: switch temporary public access to localhost.run, with rollback.
+# GPT-link v1.2: support app.lhr.life free domains, with rollback.
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -50,7 +50,7 @@ python3 - "$D/panel.py" "$stage/panel.py" <<'PY'
 import pathlib,sys
 s=pathlib.Path(sys.argv[1]).read_text()
 old=r"https://[a-z0-9-]+\.trycloudflare\.com\Z"
-new=r"https://[a-z0-9-]+\.(?:trycloudflare\.com|lhr\.life|localhost\.run)\Z"
+new=r"https://[a-z0-9-]+\.(?:trycloudflare\.com|(?:app\.)?lhr\.life|localhost\.run)\Z"
 if s.count(old)!=1: raise SystemExit("面板 URL 校验版本不匹配")
 s=s.replace(old,new)
 old="    def host_ok(self): return bool(origin() and self.headers.get('Host','').lower()==urlsplit(origin()).netloc)"
@@ -84,14 +84,16 @@ def stop(*_):
     if proc.poll() is None: proc.terminate()
 signal.signal(signal.SIGTERM,stop)
 signal.signal(signal.SIGINT,stop)
-pattern=re.compile(r'https://[a-z0-9-]+\.(?:lhr\.life|localhost\.run)\b')
+pattern=re.compile(r'(?<![a-zA-Z0-9.-])(?:https://)?([a-z0-9-]+\.(?:app\.)?lhr\.life)(?![a-zA-Z0-9.-])')
 try:
     for line in proc.stdout:
         print(line.rstrip(),flush=True)
-        matches=pattern.findall(line)
-        # Provider announcement, not documentation links.
-        if matches and ('tunneled' in line.lower() or 'tunnel' in line.lower() or '.lhr.life' in matches[0]):
-            u=matches[-1]
+        # Free-tier notices can contain a bare hostname rather than an HTTPS URL.
+        # Only accept provider-owned lhr.life candidates; gpt-url verifies the actual page.
+        clean=re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', line)
+        matches=pattern.findall(clean)
+        if matches:
+            u='https://'+matches[-1]
             tmp=p.with_suffix('.tmp')
             tmp.write_text(u+'\n')
             tmp.chmod(0o644)
@@ -115,7 +117,7 @@ systemctl is-active --quiet gpt-link-tunnel.service || fail '隧道未运行。'
 p=/run/gpt-link-tunnel/url
 [[ -r $p ]] || fail '隧道尚未取得候选域名。'
 u=$(cat "$p")
-[[ $u =~ ^https://[a-z0-9-]+\.(trycloudflare\.com|lhr\.life|localhost\.run)$ ]] || fail '候选域名不符合要求。'
+[[ $u =~ ^https://[a-z0-9-]+\.(trycloudflare\.com|(app\.)?lhr\.life|localhost\.run)$ ]] || fail '候选域名不符合要求。'
 host=$(printf '%s' "$u" | cut -c9-)
 code=$(curl --noproxy '*' -sS --max-time 5 -H "Host: $host" -H 'X-Forwarded-Proto: https' -o /dev/null -w '%{http_code}' http://127.0.0.1:8443/admin/) || fail '本地登录请求失败。'
 [[ $code == 200 ]] || fail "本地登录页面 HTTP $code"
@@ -138,7 +140,7 @@ install -m 0755 "$stage/gpt-url" /usr/local/bin/gpt-url
 systemctl restart gpt-link.service
 systemctl start gpt-link-tunnel.service
 printf '正在检查替代隧道公网 HTTPS 登录页面...\n'
-for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+for ((i=1;i<=24;i++)); do
   if /usr/local/bin/gpt-url; then
     changed=0
     printf '切换成功。服务沿用原开机自启配置。原账号保留；旧登录会话和临时订阅已结束。\n'
